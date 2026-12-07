@@ -7,6 +7,7 @@
 // it saves with its own `comfybridge_output` chunk (stampOutputKind) —
 // generations saved before that show "not recorded" for 2-Pass images.
 import { imageMetadataTexts, normalizeGeneration, foreignSource } from './prompt-import';
+import { scanImages, type StorageBackend } from './storage';
 import { promptLoras, bridgeWorkflowLoras } from './lora-lookup';
 import { buildLoraSection, type LoraTools } from './metadata-ui';
 import {
@@ -60,6 +61,116 @@ export function stampOutputKind(bytes: Uint8Array, kind: OutputKind): Uint8Array
   return out;
 }
 
+// ---- Reference image marking ----
+//
+// An image used as a reference / image-to-image source is stamped (PNG only)
+// with a `comfybridge_reference_use` chunk: a JSON list of the outputs made
+// from it, so its info card can say "this is what you used". The output side
+// is already in its own graph (node 239's `image` name + the i2i/LLLite nodes).
+const USE_KEY = 'comfybridge_reference_use';
+export interface ReferenceUse { out: string; mode: 'img2img' | 'reference'; denoise?: string; strength?: string; }
+export interface ReferenceOf { name: string; mode: 'img2img' | 'reference'; denoise?: string; strength?: string; }
+
+// Which picture a generation was started from, from its graph (null = none).
+export function referenceOf(p: Record<string, any>): ReferenceOf | null {
+  const name = p && p['239'] && p['239'].inputs ? p['239'].inputs.image : null;
+  if (typeof name !== 'string' || !name) return null;
+  if (p['i2i_encode']) {
+    const d = p['158:53'] && p['158:53'].inputs ? p['158:53'].inputs.denoise : undefined;
+    return { name, mode: 'img2img', denoise: d == null ? undefined : String(d) };
+  }
+  if (p['240']) {
+    const s = p['240'].inputs ? p['240'].inputs.strength : undefined;
+    return { name, mode: 'reference', strength: s == null ? undefined : String(s) };
+  }
+  return null;
+}
+
+// The PNG with `key`'s tEXt chunk replaced (or added before IEND). Other
+// chunks are copied as they are; non-PNG bytes come back unchanged.
+function setTextChunk(bytes: Uint8Array, key: string, value: string): Uint8Array {
+  if (bytes.length < 20 || bytes[0] !== 0x89 || bytes[1] !== 0x50) return bytes;
+  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const parts: Uint8Array[] = [bytes.subarray(0, 8)];
+  let off = 8;
+  let iend: Uint8Array | null = null;
+  while (off + 12 <= bytes.length) {
+    const len = dv.getUint32(off);
+    const type = String.fromCharCode(bytes[off + 4], bytes[off + 5], bytes[off + 6], bytes[off + 7]);
+    const end = off + 12 + len;
+    if (end > bytes.length) return bytes;
+    const chunk = bytes.subarray(off, end);
+    if (type === 'IEND') { iend = chunk; break; }
+    const isOurs = type === 'tEXt' && new TextDecoder().decode(bytes.subarray(off + 8, off + 8 + Math.min(len, key.length + 1))) === `${key}\0`;
+    if (!isOurs) parts.push(chunk);
+    off = end;
+  }
+  if (!iend) return bytes;
+  const data = new TextEncoder().encode(`${key}\0${value}`);
+  const c = new Uint8Array(12 + data.length);
+  const v = new DataView(c.buffer);
+  v.setUint32(0, data.length);
+  c.set([0x74, 0x45, 0x58, 0x74], 4);
+  c.set(data, 8);
+  v.setUint32(8 + data.length, crc32(c.subarray(4, 8 + data.length)));
+  parts.push(c, iend);
+  const out = new Uint8Array(parts.reduce((n, a) => n + a.length, 0));
+  let o = 0;
+  for (const a of parts) { out.set(a, o); o += a.length; }
+  return out;
+}
+
+export function readReferenceUses(texts: Record<string, string>): ReferenceUse[] {
+  try {
+    const v = JSON.parse(texts[USE_KEY] || '[]');
+    return Array.isArray(v) ? v.filter((u) => u && typeof u.out === 'string') : [];
+  } catch { return []; }
+}
+
+// Stamps each output's reference (found by its uploaded name in the output
+// folder) with the outputs made from it. `outRels` = just those outputs (after
+// a generation), or null = the whole folder (the retroactive pass). Only PNG
+// references are rewritten, pixels untouched; a reference already listing the
+// output is left alone. Prefers a same-folder match.
+export async function markReferences(
+  backend: StorageBackend, outRels: string[] | null
+): Promise<{ scanned: number; marked: number; missing: number; skipped: number }> {
+  const all = await scanImages(backend);
+  const byName = new Map<string, string[]>();
+  for (const rel of all) {
+    const k = rel.slice(rel.lastIndexOf('/') + 1).toLowerCase();
+    const list = byName.get(k);
+    if (list) list.push(rel); else byName.set(k, [rel]);
+  }
+  const res = { scanned: 0, marked: 0, missing: 0, skipped: 0 };
+  for (const out of outRels || all) {
+    if (!/\.png$/i.test(out)) continue;
+    res.scanned++;
+    const src = await backend.readImage(out);
+    const info = src ? readGenInfo(src) : null;
+    const ref = info ? referenceOf(info.prompt) : null;
+    if (!ref) continue;
+    const dir = (r: string) => r.slice(0, Math.max(0, r.lastIndexOf('/')));
+    const cands = (byName.get(ref.name.toLowerCase()) || []).filter((r) => r !== out);
+    const target = cands.find((r) => dir(r) === dir(out)) || cands[0];
+    if (!target) { res.missing++; continue; }
+    if (!/\.png$/i.test(target)) { res.skipped++; continue; }
+    const tsrc = await backend.readImage(target);
+    const tbytes = tsrc ? dataUrlBytes(tsrc) : null;
+    if (!tbytes) { res.skipped++; continue; }
+    const uses = readReferenceUses(imageMetadataTexts(tbytes));
+    if (uses.some((u) => u.out === out)) continue;
+    uses.push({ out, mode: ref.mode, denoise: ref.denoise, strength: ref.strength });
+    const next = setTextChunk(tbytes, USE_KEY, JSON.stringify(uses));
+    if (next === tbytes) { res.skipped++; continue; }
+    let bin = '';
+    for (let i = 0; i < next.length; i += 0x8000) bin += String.fromCharCode(...next.subarray(i, i + 0x8000));
+    await backend.writeImage(target, btoa(bin), 'image/png');
+    res.marked++;
+  }
+  return res;
+}
+
 // ---- Reading a gallery image ----
 
 function dataUrlBytes(src: string): Uint8Array | null {
@@ -71,7 +182,7 @@ function dataUrlBytes(src: string): Uint8Array | null {
   return out;
 }
 
-export interface GenInfo { prompt: Record<string, any>; kind: OutputKind | null; }
+export interface GenInfo { prompt: Record<string, any>; kind: OutputKind | null; uses?: ReferenceUse[]; }
 
 // Any image's generation (prompt-import.ts): the Bridge workflow as-is, or a
 // foreign one (another ComfyUI workflow, A1111, NovelAI…) Bridge-shaped.
@@ -82,7 +193,7 @@ export function readGenInfo(src: string): GenInfo | null {
   const prompt = normalizeGeneration(texts);
   if (!prompt) return null;
   const k = texts[OUTPUT_KEY] as OutputKind | undefined;
-  return { prompt, kind: k && k in OUTPUT_LABEL ? k : null };
+  return { prompt, kind: k && k in OUTPUT_LABEL ? k : null, uses: readReferenceUses(texts) };
 }
 
 // ---- The panel ----
@@ -173,6 +284,31 @@ export function buildGenInfoPanel(src: string, onUse: (prompt: Record<string, an
     }
     file.appendChild(document.createTextNode(relPath.slice(cut + 1)));
     panel.appendChild(file);
+  }
+  // "This is what you used": outputs made from this image as a reference.
+  let uses = info ? info.uses : undefined;
+  if (!uses) {
+    const b = dataUrlBytes(src);
+    uses = b ? readReferenceUses(imageMetadataTexts(b)) : [];
+  }
+  if (uses.length) {
+    const h = document.createElement('div');
+    h.className = 'gen-info-section';
+    h.textContent = 'Used as a reference';
+    panel.appendChild(h);
+    for (const u of uses) {
+      const r = document.createElement('div');
+      r.className = 'gen-info-row block';
+      const k = document.createElement('span');
+      k.className = 'gen-info-k';
+      k.textContent = u.mode === 'img2img' ? 'Image to image' : 'Reference';
+      const v = document.createElement('span');
+      v.className = 'gen-info-v';
+      const setting = u.mode === 'img2img' ? (u.denoise ? ` (denoise ${u.denoise})` : '') : (u.strength ? ` (strength ${u.strength})` : '');
+      v.textContent = u.out + setting;
+      r.append(k, v);
+      panel.appendChild(r);
+    }
   }
   if (!info) {
     const none = document.createElement('div');
@@ -321,7 +457,15 @@ export function buildGenInfoPanel(src: string, onUse: (prompt: Record<string, an
   } else row('Upscale', 'Off');
 
   section('Reference image');
-  if (p['240']) {
+  const refUsed = referenceOf(p);
+  if (refUsed && refUsed.mode === 'img2img') {
+    row('Mode', 'Image to image');
+    row('Source image', refUsed.name);
+    row('Denoise', refUsed.denoise || '');
+    row('Resize fit', val('238', 'fit'));
+    row('Resize method', val('238', 'method'));
+  } else if (p['240']) {
+    if (refUsed) row('Source image', refUsed.name);
     row('Strength', val('240', 'strength'));
     row('Start / end', `${val('240', 'start_percent')} – ${val('240', 'end_percent')}`);
     row('Preserve wrapper', val('240', 'preserve_wrapper'));

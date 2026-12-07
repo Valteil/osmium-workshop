@@ -13,7 +13,7 @@ import {
 import { openThemeStudio } from './theme-studio';
 import { bridgeIcon } from './shared/icons';
 import { initUiZoom, buildUiZoomRow } from './ui-zoom';
-import { buildGenInfoPanel, stampOutputKind, mergedPromptText, hasCategoryPrompts, type GenInfo } from './shared/gen-info';
+import { buildGenInfoPanel, markReferences, stampOutputKind, mergedPromptText, hasCategoryPrompts, type GenInfo } from './shared/gen-info';
 import { mountMetadataTab, type LoraTools } from './shared/metadata-ui';
 import {
   imageMetadataTexts, normalizeGeneration, foreignSource, splitPromptToFields, stripA1111Syntax, mergePromptFields, type PromptFieldId
@@ -1094,6 +1094,17 @@ btnOpenOutputFolder.addEventListener('click', async () => {
   const r = await window.electronAPI.openSaveFolder('output');
   if (!r.ok) log(`Could not open the output folder: ${r.error || 'unknown error'}`);
 });
+const btnMarkRefs = $<HTMLButtonElement>('btnMarkRefs');
+btnMarkRefs.addEventListener('click', async () => {
+  if (!outputFolder) { log('Choose an output folder first.'); return; }
+  btnMarkRefs.disabled = true;
+  log('Looking through the output folder for reference images…');
+  try {
+    const r = await markReferences(desktopBackend(), null);
+    log(`Marked ${r.marked} reference image${r.marked === 1 ? '' : 's'} (${r.scanned} images checked; ${r.missing} reference file${r.missing === 1 ? '' : 's'} not in the folder, ${r.skipped} not PNG or unreadable).`);
+  } catch (e) { log(`Couldn't mark reference images: ${(e as Error).message}`); }
+  btnMarkRefs.disabled = false;
+});
 try {
   const savedOutputFolder = localStorage.getItem(OUTPUT_FOLDER_KEY);
   if (savedOutputFolder) {
@@ -1696,6 +1707,7 @@ async function runGenJob(job: GenJob): Promise<void> {
       slides.push({ label: redraw ? 'Redrawn (img2img)' : 'Upscaled (USDU)', bytes: res.imageBytes });
     }
     lastSavedImages = saved;
+    void markUsedReferences(saved.map((x) => x.relPath));
     setPreviewSlides(slides);
     return;
   }
@@ -1703,6 +1715,7 @@ async function runGenJob(job: GenJob): Promise<void> {
     if (res.imageBytes) await keep(redraw ? 'Redrawn (img2img)' : 'Upscaled (USDU)', res.imageBytes,
       stampOutputKind(res.imageBytes, redraw ? 'redrawn' : 'upscaled'), !redraw, redraw ? `${job.naming.base}_redrawn` : job.naming.base);
     lastSavedImages = saved;
+    void markUsedReferences(saved.map((x) => x.relPath));
     if (saveFailed) { genStatus.style.display = 'block'; genStatus.textContent = `${redraw ? 'Redrawn' : 'Upscaled'}, but saving failed — see Log for details.`; }
     setPreviewSlides(slides);
     return;
@@ -1716,6 +1729,7 @@ async function runGenJob(job: GenJob): Promise<void> {
   if (res.upscaledImageBytes) await keep(redraw ? 'Redrawn (img2img)' : 'Upscaled', res.upscaledImageBytes,
     stampOutputKind(res.upscaledImageBytes, redraw ? 'redrawn' : 'upscaled'), !redraw);
   lastSavedImages = saved;
+    void markUsedReferences(saved.map((x) => x.relPath));
   if (saveFailed) {
     genStatus.style.display = 'block';
     genStatus.textContent = 'Generated, but saving failed — see Log for details.';
@@ -1726,6 +1740,16 @@ async function runGenJob(job: GenJob): Promise<void> {
 btnGenerate.addEventListener('click', generate);
 
 // ---------------- WD14 tagging (shared/wd14-tag.ts) ----------------
+
+// A picture used as a reference / image-to-image source gets a note naming the
+// outputs made from it (gen-info.ts markReferences). Best effort, never blocks.
+async function markUsedReferences(rels: string[] | null): Promise<void> {
+  if (!outputFolder) return;
+  try {
+    const r = await markReferences(desktopBackend(), rels && rels.length ? rels : (rels === null ? null : []));
+    if (r.marked) log(`Marked ${r.marked} reference image${r.marked === 1 ? '' : 's'} in the output folder.`);
+  } catch (e) { log(`Couldn't mark reference images: ${(e as Error).message}`); }
+}
 let lastSavedImages: Wd14SavedImage[] = [];
 let wd14TagModels: string[] = [];
 async function useTagsAsPrompt(tags: string): Promise<void> {
