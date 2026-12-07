@@ -160,6 +160,9 @@ function sinkFor(clientId: string): ComfyLocalEventSink {
       if (channel === 'gen-progress' || channel === 'synthdat-progress') {
         ws.send(JSON.stringify({ type: 'progress', data: { value: payload.value, max: payload.max } }));
       } else if (payload && payload.bytes) {
+        // A slow link (Tailscale relay) can't keep up with one frame per step: skip
+        // a preview while the last ones are still unsent, so progress stays current.
+        if ((ws as any).bufferedAmount > 32 * 1024) return;
         const head = Buffer.alloc(8);
         head.writeUInt32BE(1, 0);
         head.writeUInt32BE(/png/i.test(payload.mime || '') ? 2 : 1, 4);

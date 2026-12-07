@@ -883,20 +883,22 @@ def progress_hook(value, total, preview_image, prompt_id=None, node_id=None):
     comfy.model_management.throw_exception_if_processing_interrupted()
     get_progress_state().update_progress(node_id, value, total, preview_image)
     if _JOB_CLIENT is not None:
-        SHARE.to_client(_JOB_CLIENT, text=json.dumps({"type": "progress", "data": {"value": value, "max": total}}))
+        SHARE.to_client(_JOB_CLIENT, text=json.dumps({"type": "progress", "data": {"value": value, "max": total}}), latest="progress")
     else:
         send({"event": "progress", "value": value, "max": total})
     if preview_image is not None:
         fmt, img, max_size = preview_image
         try:
-            if max_size is not None:
+            remote = _JOB_CLIENT is not None  # a phone: keep previews small (it may be on a slow relay)
+            if max_size is not None or remote:
                 img = img.copy()
-                img.thumbnail((max_size, max_size))
+                side = min(max_size or 320, 320) if remote else max_size
+                img.thumbnail((side, side))
             buf = io.BytesIO()
-            img.save(buf, format="JPEG", quality=85)
+            img.save(buf, format="JPEG", quality=65 if remote else 85)
             if _JOB_CLIENT is not None:
                 # ComfyUI's binary preview frame: event 1, image type 1 = JPEG.
-                SHARE.to_client(_JOB_CLIENT, binary=(1).to_bytes(4, "big") + (1).to_bytes(4, "big") + buf.getvalue())
+                SHARE.to_client(_JOB_CLIENT, binary=(1).to_bytes(4, "big") + (1).to_bytes(4, "big") + buf.getvalue(), latest="preview")
             else:
                 send({"event": "preview", "mime": "image/jpeg", "b64": base64.b64encode(buf.getvalue()).decode("ascii")})
         except Exception:  # a preview is never worth failing a generation over
@@ -1575,6 +1577,8 @@ class ShareServer:
         self.runner = None
         self.port = 0
         self.sockets = {}      # client id -> WebSocketResponse
+        self._latest = {}      # client id -> {"progress": str, "preview": bytes} (newest only)
+        self._pumping = set()  # client ids with a sender task running
         self.log_subs = set()  # client ids streaming the console
         self.uploads = {}      # name -> bytes
         self.history = {}      # prompt id -> /history record ({} while running)
@@ -1818,12 +1822,48 @@ class ShareServer:
             raise
         self.runner = runner
 
-    def to_client(self, cid, text=None, binary=None):
+    def to_client(self, cid, text=None, binary=None, latest=None):
+        """latest='progress'|'preview': only the newest of that kind is kept per phone.
+        Every sampling step pushes one of each; over a slow link (a Tailscale relay,
+        ~10-25 KB/s) an unbounded queue made progress arrive minutes late and starved
+        image downloads of bandwidth, so a stale one is replaced instead of queued."""
         sock = self.sockets.get(cid)
         if sock is None or self.loop is None or sock.closed:
             return
-        coro = sock.send_str(text) if text is not None else sock.send_bytes(binary)
-        asyncio.run_coroutine_threadsafe(coro, self.loop)
+        if latest is None:
+            coro = sock.send_str(text) if text is not None else sock.send_bytes(binary)
+            asyncio.run_coroutine_threadsafe(coro, self.loop)
+            return
+        self.loop.call_soon_threadsafe(self._offer, cid, latest, text if text is not None else binary)
+
+    def _offer(self, cid, kind, payload):
+        slots = self._latest.setdefault(cid, {})
+        slots[kind] = payload
+        if cid not in self._pumping:
+            self._pumping.add(cid)
+            self.loop.create_task(self._pump(cid))
+
+    async def _pump(self, cid):
+        try:
+            while True:
+                slots = self._latest.get(cid)
+                sock = self.sockets.get(cid)
+                if not slots or sock is None or sock.closed:
+                    break
+                progress = slots.pop("progress", None)
+                preview = slots.pop("preview", None)
+                if progress is None and preview is None:
+                    break
+                if progress is not None:
+                    await sock.send_str(progress)
+                if preview is not None:
+                    await sock.send_bytes(preview)
+        except Exception:
+            pass
+        finally:
+            self._pumping.discard(cid)
+            if cid not in self.sockets:
+                self._latest.pop(cid, None)
 
     def logs(self, entries):
         if not self.log_subs or self.loop is None:
